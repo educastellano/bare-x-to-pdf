@@ -9,7 +9,9 @@ const supportedDocumentMimetypes = [
   'application/vnd.openxmlformats-officedocument.spreadsheetml.template',
   'application/vnd.ms-excel.sheet.macroenabled.12',
   'application/vnd.ms-excel.template.macroenabled.12',
-  'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  'text/markdown',
+  'text/x-markdown'
 ]
 
 function isMimeTypeSupported(mimetype) {
