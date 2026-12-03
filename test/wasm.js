@@ -4,6 +4,7 @@ const path = require('bare-path')
 const crypto = require('bare-crypto')
 const instantiate = require('bare-wasm-abi')
 const { MemoryDirectory } = require('bare-wasi/memory')
+const { spawnSync } = require('bare-subprocess')
 const converter = require('..')
 const { binding: native } = require('../binding')
 
@@ -53,8 +54,8 @@ function attempt(fn) {
   }
 }
 
-test('the wasm addon exports only convertSync', { skip }, (t) => {
-  t.alike(Object.keys(load()), ['convertSync'])
+test('the wasm addon exports only synchronous calls', { skip }, (t) => {
+  t.alike(Object.keys(load()), ['convertSync', 'createJob', 'stepJobSync', 'releaseJob'])
 })
 
 test('the wasm addon matches the native build', { skip }, (t) => {
@@ -108,4 +109,86 @@ test('the wasm addon cannot see the host fonts directory', { skip }, (t) => {
 
   const pdf = Buffer.from(binding.convertSync(markdown, 'md', 'pdf', '/fonts'))
   t.is(pdf.subarray(0, 5).toString(), '%PDF-', 'the instance survives the error')
+})
+
+function bigMarkdown() {
+  const paragraphs = Array.from(
+    { length: 20000 },
+    (_, i) => `Paragraph ${i} with enough words to fill a line of body text in the document.\n`
+  )
+  return Buffer.from(paragraphs.join('\n'))
+}
+
+test('a wasm job returns after every step and matches convertSync', { skip }, (t) => {
+  const binding = load()
+  const big = bigMarkdown()
+  const job = binding.createJob(big, 'md', 'pdf', '/fonts')
+  let steps = 0
+  let pdf = null
+  while (pdf === null) {
+    pdf = binding.stepJobSync(job)
+    steps++
+  }
+  binding.releaseJob(job)
+  t.ok(steps > 5, `${steps} steps`)
+  t.ok(Buffer.from(pdf).equals(Buffer.from(binding.convertSync(big, 'md', 'pdf', '/fonts'))))
+})
+
+test('a wasm job released midway stops, and the instance stays usable', { skip }, (t) => {
+  const binding = load()
+  const job = binding.createJob(bigMarkdown(), 'md', 'pdf', '/fonts')
+  t.is(binding.stepJobSync(job), null)
+  t.is(binding.stepJobSync(job), null)
+  binding.releaseJob(job)
+  t.exception(() => binding.stepJobSync(job), /released/)
+
+  const pdf = Buffer.from(binding.convertSync(markdown, 'md', 'pdf', '/fonts'))
+  t.is(pdf.subarray(0, 5).toString(), '%PDF-', 'the instance converts afterwards')
+})
+
+function withPrebuild(fn) {
+  const dir = path.join(__dirname, '..', 'prebuilds', 'wasi-wasm32')
+  const file = path.join(dir, 'bare-x-to-pdf.wasm')
+  const created = !fs.existsSync(path.dirname(dir))
+  const previous = fs.existsSync(file) ? fs.readFileSync(file) : null
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(file, bytes)
+  try {
+    return fn()
+  } finally {
+    if (created) fs.rmSync(path.dirname(dir), { recursive: true })
+    else if (previous === null) fs.rmSync(file)
+    else fs.writeFileSync(file, previous)
+  }
+}
+
+function convertInWasm(abortOnTurn, ...flags) {
+  const driver = path.join(__dirname, 'wasm', 'driver.js')
+  const result = spawnSync(Bare.argv[0], [driver, String(abortOnTurn), ...flags])
+  return JSON.parse(result.stdout.toString().trim().split('\n').pop())
+}
+
+test('convert on wasm rejects for an abort sent at any turn before it settles', { skip }, (t) => {
+  withPrebuild(() => {
+    for (let turn = 1; turn <= 20; turn++) {
+      const result = convertInWasm(turn)
+      if (!result.abortedBeforeSettled) {
+        t.is(result.outcome, 'resolved', `turn ${turn}: aborting after it settled changes nothing`)
+        t.is(result.header, '%PDF-')
+        t.ok(turn > 2, `the conversion took ${turn - 1} turns`)
+        return
+      }
+      t.is(result.outcome, 'rejected', `turn ${turn}: aborted before it settled`)
+      t.is(result.name, 'AbortError')
+    }
+    t.fail('the conversion never settled')
+  })
+})
+
+test('convert on wasm rejects with the RuntimeError of a step that traps', { skip }, (t) => {
+  withPrebuild(() => {
+    const result = convertInWasm(0, 'no-random')
+    t.is(result.outcome, 'rejected')
+    t.is(result.name, 'RuntimeError')
+  })
 })

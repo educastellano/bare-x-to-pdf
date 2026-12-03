@@ -170,7 +170,8 @@ function prepare(input, opts) {
   if (opts.fontsDir && opts.fontsDir.includes('\0')) {
     throw new TypeError('convert: opts.fontsDir must not contain NUL characters')
   }
-  if (opts.signal !== undefined && opts.signal !== null && !isSignal(opts.signal)) {
+  const signal = opts.signal === undefined || opts.signal === null ? null : opts.signal
+  if (signal !== null && !isSignal(signal)) {
     throw new TypeError('convert: opts.signal must be an AbortSignal')
   }
 
@@ -182,7 +183,7 @@ function prepare(input, opts) {
     throw new Error(`convert: ${from} to ${to} is not supported`)
   }
 
-  return [bytes, from, to, opts.fontsDir || FONTS_DIR]
+  return { args: [bytes, from, to, opts.fontsDir || FONTS_DIR], signal }
 }
 
 function optional(value) {
@@ -190,46 +191,61 @@ function optional(value) {
 }
 
 function isSignal(value) {
-  return (
-    typeof value === 'object' &&
-    typeof value.aborted === 'boolean' &&
-    typeof value.addEventListener === 'function' &&
-    typeof value.removeEventListener === 'function'
-  )
+  return typeof value === 'object' && 'aborted' in value
 }
 
 function throwIfAborted(signal) {
-  if (signal && signal.aborted) throw signal.reason
+  if (signal === null || signal.aborted !== true) return
+  if (signal.reason !== undefined) throw signal.reason
+  const err = new Error('conversion cancelled')
+  err.code = 'CANCELLED'
+  throw err
+}
+
+function nextTurn() {
+  return new Promise((resolve) => setImmediate(resolve))
 }
 
 async function convert(input, opts = {}) {
-  const args = prepare(input, opts)
-  const signal = opts.signal
+  const { args, signal } = prepare(input, opts)
   throwIfAborted(signal)
-  // The WebAssembly addon has no thread pool, so it converts on the calling
-  // thread; run it in a worker to keep the JavaScript thread free.
-  if (binding.convert === undefined) return Buffer.from(binding.convertSync(...args))
-  if (!signal) return Buffer.from(await binding.convert(...args))
-
-  const token = binding.createCancel()
-  const onabort = () => binding.cancel(token)
-  signal.addEventListener('abort', onabort)
+  const job = binding.createJob(...args)
+  let stepThrew = false
   try {
-    const pdf = await binding.convert(...args, token)
-    throwIfAborted(signal)
-    return Buffer.from(pdf)
-  } catch (err) {
-    throwIfAborted(signal)
-    throw err
+    while (true) {
+      if (binding.stepJob === undefined) await nextTurn()
+      throwIfAborted(signal)
+      stepThrew = true
+      const pdf =
+        binding.stepJob === undefined ? binding.stepJobSync(job) : await binding.stepJob(job)
+      stepThrew = false
+      if (pdf !== null) {
+        throwIfAborted(signal)
+        return Buffer.from(pdf)
+      }
+    }
   } finally {
-    signal.removeEventListener('abort', onabort)
+    if (!stepThrew) binding.releaseJob(job)
   }
 }
 
 function convertSync(input, opts = {}) {
-  const args = prepare(input, opts)
-  throwIfAborted(opts.signal)
-  return Buffer.from(binding.convertSync(...args))
+  const { args, signal } = prepare(input, opts)
+  if (signal === null) return Buffer.from(binding.convertSync(...args))
+  throwIfAborted(signal)
+  const job = binding.createJob(...args)
+  let stepThrew = false
+  try {
+    while (true) {
+      stepThrew = true
+      const pdf = binding.stepJobSync(job)
+      stepThrew = false
+      throwIfAborted(signal)
+      if (pdf !== null) return Buffer.from(pdf)
+    }
+  } finally {
+    if (!stepThrew) binding.releaseJob(job)
+  }
 }
 
 function supports(from, to) {
